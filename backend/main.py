@@ -16,16 +16,15 @@ import db
 import os
 from fastapi.middleware.cors import CORSMiddleware
 
-raw_origins = os.getenv(
-    "CORS_ORIGINS",
-    "https://flowra-jade.vercel.app,http://localhost:5173,http://127.0.0.1:5173",
-)
-allowed_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX"),
+    allow_origins=[
+        "https://flowra-jade.vercel.app",
+        "https://flowra-git-main-manju-9fac.vercel.app",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_origin_regex=r"^https://flowra(-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
