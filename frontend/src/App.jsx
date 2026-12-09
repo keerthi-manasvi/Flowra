@@ -2,7 +2,6 @@ import CanvasControls from './CanvasControls.jsx';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
-  Controls,
   MarkerType,
   ReactFlow,
   ReactFlowProvider,
@@ -19,8 +18,11 @@ import NodeDetailModal from './NodeDetailModal.jsx';
 const nodeTypes = { chatThread: ChatThreadNode };
 const edgeOptions = { type: 'default', markerEnd: { type: MarkerType.ArrowClosed } };
 
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+const apiUrl = (path) => `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+
 async function request(method, url, body) {
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body),
@@ -94,7 +96,7 @@ function Canvas() {
   const fitted = useRef(false);
   const [selectedId, setSelectedId] = useState(null);
   const selected = nodes.find((n) => n.id === selectedId); // derived, so it never goes stale
-    const onNodeClick = useCallback((e, n) => {
+  const onNodeClick = useCallback((e, n) => {
     if (!e.target.closest('button, input, textarea, summary, .pop') && !window.getSelection()?.toString()) setSelectedId(n.id);
   }, []);
   const focusNode = useCallback(
@@ -147,56 +149,56 @@ function Canvas() {
     [commit],
   );
   const deleteThread = useCallback(
-  async (threadId) => {
-    const res = await fetch(`/api/threads/${threadId}`, {
-      method: 'DELETE',
-    });
+    async (threadId) => {
+      const res = await fetch(apiUrl(`/api/threads/${threadId}`), {
+        method: 'DELETE',
+      });
 
-    if (!res.ok) {
-      const { detail } = await res.json().catch(() => ({}));
-      throw new Error(
-        typeof detail === 'string'
-          ? detail
-          : res.statusText
+      if (!res.ok) {
+        const { detail } = await res.json().catch(() => ({}));
+        throw new Error(
+          typeof detail === 'string'
+            ? detail
+            : res.statusText
+        );
+      }
+
+      const graph = await res.json();
+
+      const alive = new Set(
+        graph.nodes.map((node) => node.id)
       );
-    }
 
-    const graph = await res.json();
+      const nextNodes = nodesRef.current.filter(
+        (node) => alive.has(node.id)
+      );
 
-    const alive = new Set(
-      graph.nodes.map((node) => node.id)
-    );
+      const nextEdges = edgesRef.current.filter(
+        (edge) =>
+          alive.has(edge.source) &&
+          alive.has(edge.target)
+      );
 
-    const nextNodes = nodesRef.current.filter(
-      (node) => alive.has(node.id)
-    );
+      nodesRef.current = nextNodes;
+      edgesRef.current = nextEdges;
 
-    const nextEdges = edgesRef.current.filter(
-      (edge) =>
-        alive.has(edge.source) &&
-        alive.has(edge.target)
-    );
+      const laidOut = layout(
+        nextNodes,
+        nextEdges,
+        null
+      );
 
-    nodesRef.current = nextNodes;
-    edgesRef.current = nextEdges;
+      nodesRef.current = laidOut;
+      edgesRef.current = nextEdges;
 
-    const laidOut = layout(
-      nextNodes,
-      nextEdges,
-      null
-    );
-
-    nodesRef.current = laidOut;
-    edgesRef.current = nextEdges;
-
-    setNodes(laidOut);
-    setEdges(nextEdges);
-  },
-  [setNodes, setEdges]
-);
+      setNodes(laidOut);
+      setEdges(nextEdges);
+    },
+    [setNodes, setEdges]
+  );
 
   useEffect(() => {
-    fetch('/api/graph')
+    fetch(apiUrl('/api/graph'))
       .then((r) => r.json())
       .then((g) => commit({ ...g, thread_id: null }))
       .catch(console.error);
@@ -210,7 +212,7 @@ function Canvas() {
     }
   }, [initialized, nodes.length, fitView]);
 
-    // Figma-style zoom: Ctrl/Cmd+wheel and trackpad pinch, exponential, cursor-anchored, applied instantly once per frame.
+  // Figma-style zoom: Ctrl/Cmd+wheel and trackpad pinch, exponential, cursor-anchored, applied instantly once per frame.
   useEffect(() => {
     const el = wrap.current;
     let raf = 0, acc = 0, px = 0, py = 0, idle = 0;
@@ -247,53 +249,53 @@ function Canvas() {
   const context = useMemo(() => ({ sendMessage, forkThread, deleteThread }), [sendMessage, forkThread, deleteThread]);
 
   return (
-  <CanvasContext.Provider value={context}>
-    <div
-      ref={wrap}
-      style={{
-        width: '100%',
-        height: '100%',
-      }}
-    >
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        preventScrolling={false}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onNodeClick={onNodeClick}
-        defaultEdgeOptions={edgeOptions}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable={false}
-        deleteKeyCode={null}
-        minZoom={0.2}
-        maxZoom={2}
-        panOnScroll
-        panOnScrollSpeed={1.5}
-        onlyRenderVisibleElements
-        zoomOnScroll={false}
-        panOnDrag={[1, 2]}
-        colorMode="system"
-        proOptions={{ hideAttribution: true }}
+    <CanvasContext.Provider value={context}>
+      <div
+        ref={wrap}
+        style={{
+          width: '100%',
+          height: '100%',
+        }}
       >
-        <Background gap={24} />
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          preventScrolling={false}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onNodeClick={onNodeClick}
+          defaultEdgeOptions={edgeOptions}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={false}
+          deleteKeyCode={null}
+          minZoom={0.2}
+          maxZoom={2}
+          panOnScroll
+          panOnScrollSpeed={1.5}
+          onlyRenderVisibleElements
+          zoomOnScroll={false}
+          panOnDrag={[1, 2]}
+          colorMode="system"
+          proOptions={{ hideAttribution: true }}
+        >
+          <Background gap={24} />
 
-        <CanvasControls />
-      </ReactFlow>
-    </div>
-    <NewThread onStart={startThread} />
-    {selected && (
-      <NodeDetailModal
-        node={selected}
-        onClose={() => setSelectedId(null)}
-        onFork={forkThread}
-        onSelect={focusNode}
-      />
-    )}
-  </CanvasContext.Provider>
-);
+          <CanvasControls />
+        </ReactFlow>
+      </div>
+      <NewThread onStart={startThread} />
+      {selected && (
+        <NodeDetailModal
+          node={selected}
+          onClose={() => setSelectedId(null)}
+          onFork={forkThread}
+          onSelect={focusNode}
+        />
+      )}
+    </CanvasContext.Provider>
+  );
 }
 
 export default function App() {
