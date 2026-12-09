@@ -23,7 +23,7 @@
 ## Tech Stack
 
 - **Frontend:** React, Vite, Tailwind CSS, interactive node canvas UI
-- **Backend Orchestration:** Python API gateway
+- **Backend Orchestration:** Python API gateway (FastAPI)
 - **Constraint Management:** Decision and Constraint Propagation Graph
 - **Database:** SQLite
 
@@ -47,10 +47,10 @@ Flowra/
 python -m venv .venv
 
 # Windows PowerShell
-.\\.venv\\Scripts\\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 
 # Windows Command Prompt
-.\\.venv\\Scripts\\activate.bat
+.\.venv\Scripts\activate.bat
 
 # macOS / Linux
 source .venv/bin/activate
@@ -70,15 +70,13 @@ npm install
 
 ### 3. Configure environment variables
 
-Create a `.env` file in the backend directory (or wherever your backend loads environment variables) and add the values required by your configured LLM provider:
+Create a `.env` file in the `backend` directory and add the values required by your configured LLM provider:
 
 ```env
 LLM_API_KEY=your_llm_api_key
 LLM_MODEL=your_model_name
-GATEWAY_PORT=8000
-DATABASE_URL=sqlite:///./db/flowra.sqlite
 ```
-
+By default, `backend/db.py` uses `forkcanvas.db` locally and `/tmp/forkcanvas.db` on Vercel. Do not commit your real `.env` file or API key, and keep `.env` listed in `.gitignore`.
 Do not commit your real `.env` file or API key. Keep `.env` listed in `.gitignore`.
 
 ### 4. Run the app

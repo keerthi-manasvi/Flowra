@@ -1,10 +1,16 @@
 import json
+import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-DB_PATH = str(Path(__file__).resolve().parent / "forkcanvas.db")
+default_db = (
+    "/tmp/forkcanvas.db"
+    if os.environ.get("VERCEL")
+    else str(Path(__file__).resolve().parent / "forkcanvas.db")
+)
+DB_PATH = os.environ.get("DB_PATH", default_db)
 
 # Only run when the old message-level `nodes` table exists. Every user node becomes a thread
 # holding itself + its assistant replies; its parent thread is the user node two hops up.
@@ -70,6 +76,7 @@ ORDER BY chain.depth DESC, m.rowid
 
 @contextmanager
 def db():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0)  # wait on a busy writer instead of raising
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

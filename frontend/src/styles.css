@@ -16,7 +16,7 @@
 @media (prefers-color-scheme: dark) {
   .detail {
     background: var(--card);
-    border-color: #30363d;
+    border-color: #222122;
   }
 }
 
@@ -28,8 +28,10 @@ body,
   color: var(--ink);
 }
 
-.react-flow {
-  background-color: #f8f8f6;
+.react-flow,
+.react-flow.dark{
+  --xy-background-color-default: #e9eaeaf4;
+  background-color: #b6b3b5 !important;
   background-image: radial-gradient(#d0d7de 1px, transparent 1px);
   background-size: 16px 16px;
 }
@@ -93,7 +95,7 @@ textarea:focus-visible {
   box-sizing: border-box;
   padding: 10px 12px;
   color: var(--ink);
-  background: #efe2e9;
+  background: #798670;
   border: 1px solid #666664;
   border-radius: 8px;
   box-shadow: 0 1px 3px rgba(31, 35, 40, 0.08);
@@ -175,7 +177,7 @@ textarea:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
-  color: var(--head);
+  color: var(--card);
 }
 
 .node.thread header button {
