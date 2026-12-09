@@ -5,12 +5,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-default_db = (
-    "/tmp/forkcanvas.db"
-    if os.environ.get("VERCEL")
-    else str(Path(__file__).resolve().parent / "forkcanvas.db")
-)
-DB_PATH = os.environ.get("DB_PATH", default_db)
+if os.environ.get("VERCEL"):
+    DB_PATH = "/tmp/forkcanvas.db"
+else:
+    DB_PATH = os.environ.get("DB_PATH") or str(Path(__file__).resolve().parent / "forkcanvas.db")
 
 # Only run when the old message-level `nodes` table exists. Every user node becomes a thread
 # holding itself + its assistant replies; its parent thread is the user node two hops up.
@@ -150,6 +148,7 @@ def add_messages(thread_id, msgs):
     with db() as c:
         _append(c, thread_id, msgs)
 
+
 def delete_thread(thread_id):
     """Delete a thread and all its descendants in one statement. False if it doesn't exist.
     threads.parent_id has no ON DELETE CASCADE, so the subtree is selected explicitly;
@@ -160,6 +159,7 @@ def delete_thread(thread_id):
             " DELETE FROM threads WHERE id IN (SELECT id FROM sub)",
             (thread_id,),
         ).rowcount > 0
+
 
 def get_thread_messages(thread_id):
     with db() as c:
@@ -210,7 +210,11 @@ def _update(child_id, expr, arg):
     # `expr` is a constant from this module; the single UPDATE is atomic, so concurrent writers can't lose updates.
     with db() as c:
         n = c.execute(f"UPDATE edge_constraints SET overrides = {expr} WHERE child_id = ?", (arg, child_id)).rowcount
-        return n == 1 and _edge(c.execute("SELECT * FROM edge_constraints WHERE child_id = ?", (child_id,)).fetchone()) or None
+        return (
+            n == 1
+            and _edge(c.execute("SELECT * FROM edge_constraints WHERE child_id = ?", (child_id,)).fetchone())
+            or None
+        )
 
 
 def set_override(child_id, patch):

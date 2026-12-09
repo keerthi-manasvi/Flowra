@@ -36,7 +36,7 @@ Reply with a JSON object only:
 
 # Fenced-code tags that count as a programming language, normalised through ALIASES.
 LANGS = {
-    "python", "javascript", "typescript", "go", "java", "rust", 
+    "python", "javascript", "typescript", "go", "java", "rust",
     "ruby", "php", "csharp", "cpp", "c", "kotlin", "swift", "scala",
     "react", "jsx", "tsx", "html", "css"
 }
@@ -250,13 +250,6 @@ def create_thread(body: NewThread):
         **graph()
     }
 
-    try:
-        db.create_thread(thread_id, body.parent_id, msgs, edge)
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "thread id already exists")
-
-    return {"thread_id": thread_id, "messages": db.get_thread_messages(thread_id), **graph()}
-
 
 @app.post("/api/threads/{thread_id}/messages", status_code=201)
 def post_message(thread_id: str, body: NewMessage):
@@ -270,11 +263,13 @@ def post_message(thread_id: str, body: NewMessage):
 
     return {"thread_id": thread_id, "messages": db.get_thread_messages(thread_id), **graph()}
 
+
 @app.delete("/api/threads/{thread_id}")
 def delete_thread(thread_id: str):
     if not db.delete_thread(thread_id):
         raise HTTPException(404, "thread not found")
     return graph()
+
 
 @app.put("/api/threads/{thread_id}/constraints")
 def override(thread_id: str, body: Override):
