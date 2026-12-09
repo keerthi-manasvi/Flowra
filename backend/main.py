@@ -10,25 +10,10 @@ from typing import Annotated, Literal
 import openai
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 import db
-import os
-from fastapi.middleware.cors import CORSMiddleware
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "https://flowra-jade.vercel.app",
-        "https://flowra-git-main-manju-9fac.vercel.app",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_origin_regex=r"^https://flowra(-[a-z0-9-]+)?\.vercel\.app$",
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
-)
 
 load_dotenv(override=True)  # backend/.env
 log = logging.getLogger("forkcanvas")
@@ -82,6 +67,20 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "[https://flowra-jade.vercel.app](https://flowra-jade.vercel.app)",
+        "[https://flowra-git-main-manju-9fac.vercel.app](https://flowra-git-main-manju-9fac.vercel.app)",
+        "http://localhost:5173",
+        "[http://127.0.0.1:5173](http://127.0.0.1:5173)",
+    ],
+    allow_origin_regex=r"^https://flowra(-[a-z0-9-]+)?\.vercel\.app$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+)
 
 
 class NewThread(BaseModel):
