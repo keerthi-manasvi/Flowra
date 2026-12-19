@@ -14,6 +14,9 @@ import '@xyflow/react/dist/style.css';
 import ChatThreadNode, { CanvasContext } from './ChatThreadNode.jsx';
 import { layout } from './layout.js';
 import NodeDetailModal from './NodeDetailModal.jsx';
+import AuthPage from './AuthPage.jsx';
+import { apiGet, apiPost, apiRequest } from './api.js';
+import { supabase } from './supabase.js';
 
 const nodeTypes = { chatThread: ChatThreadNode };
 const edgeOptions = { type: 'default', markerEnd: { type: MarkerType.ArrowClosed } };
@@ -87,7 +90,7 @@ function NewThread({ onStart }) {
   );
 }
 
-function Canvas() {
+function Canvas({ conversationId, onActivity }) {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const { fitView, getViewport, setViewport } = useReactFlow();
@@ -95,6 +98,7 @@ function Canvas() {
   const initialized = useNodesInitialized();
   const fitted = useRef(false);
   const [selectedId, setSelectedId] = useState(null);
+  const [graphError, setGraphError] = useState('');
   const selected = nodes.find((n) => n.id === selectedId); // derived, so it never goes stale
   const onNodeClick = useCallback((e, n) => {
     if (!e.target.closest('button, input, textarea, summary, .pop') && !window.getSelection()?.toString()) setSelectedId(n.id);
@@ -110,14 +114,14 @@ function Canvas() {
   // Refs hold the latest graph so concurrent async completions never merge into stale state.
   const nodesRef = useRef(nodes);
   const edgesRef = useRef(edges);
+  const conversationRef = useRef(conversationId);
   nodesRef.current = nodes;
   edgesRef.current = edges;
+  conversationRef.current = conversationId;
 
-  // Merge a server response (whole graph + `thread_id` of the thread the request touched).
-  // Only that thread's data is overwritten; other nodes keep their current state, so a response
-  // computed before another request finished can never roll it back. Nothing is ever deleted.
   const commit = useCallback(
-    (res, anchorId) => {
+    (res, anchorId, sourceConversationId) => {
+      if (sourceConversationId !== conversationRef.current) return;
       const byId = new Map(nodesRef.current.map((n) => [n.id, n]));
       for (const n of res.nodes) {
         const prev = byId.get(n.id);
@@ -137,72 +141,81 @@ function Canvas() {
   );
 
   const sendMessage = useCallback(
-    (threadId, content) => post(`/api/threads/${threadId}/messages`, { content }).then((r) => commit(r, threadId)),
-    [commit],
+    (threadId, content) => apiPost(
+      `/api/conversations/${conversationId}/threads/${threadId}/messages`,
+      { content },
+    ).then((r) => {
+      commit(r, threadId, conversationId);
+      onActivity();
+    }),
+    [commit, conversationId, onActivity],
   );
   const forkThread = useCallback(
-    (parentId) => post('/api/threads', { parent_id: parentId }).then((r) => commit(r, parentId)),
-    [commit],
+    (parentId) => apiPost(
+      `/api/conversations/${conversationId}/threads`,
+      { parent_id: parentId },
+    ).then((r) => {
+      commit(r, parentId, conversationId);
+      onActivity();
+    }),
+    [commit, conversationId, onActivity],
   );
   const startThread = useCallback(
-    (content) => post('/api/threads', { content }).then((r) => commit(r, null)),
-    [commit],
+    (content) => apiPost(
+      `/api/conversations/${conversationId}/threads`,
+      { content },
+    ).then((r) => {
+      commit(r, null, conversationId);
+      onActivity();
+    }),
+    [commit, conversationId, onActivity],
   );
   const deleteThread = useCallback(
     async (threadId) => {
-      const res = await fetch(apiUrl(`/api/threads/${threadId}`), {
-        method: 'DELETE',
-      });
-
-      if (!res.ok) {
-        const { detail } = await res.json().catch(() => ({}));
-        throw new Error(
-          typeof detail === 'string'
-            ? detail
-            : res.statusText
-        );
-      }
-
-      const graph = await res.json();
-
-      const alive = new Set(
-        graph.nodes.map((node) => node.id)
+      const graph = await apiRequest(
+        'DELETE',
+        `/api/conversations/${conversationId}/threads/${threadId}`,
       );
-
-      const nextNodes = nodesRef.current.filter(
-        (node) => alive.has(node.id)
-      );
-
-      const nextEdges = edgesRef.current.filter(
-        (edge) =>
-          alive.has(edge.source) &&
-          alive.has(edge.target)
-      );
-
-      nodesRef.current = nextNodes;
-      edgesRef.current = nextEdges;
-
-      const laidOut = layout(
-        nextNodes,
-        nextEdges,
-        null
-      );
-
-      nodesRef.current = laidOut;
-      edgesRef.current = nextEdges;
-
+      if (conversationRef.current !== conversationId) return;
+      const previous = new Map(nodesRef.current.map((node) => [node.id, node]));
+      const nextNodes = graph.nodes.map((node) => ({
+        ...node,
+        position: previous.get(node.id)?.position ?? node.position,
+      }));
+      const laidOut = layout(nextNodes, graph.edges, null);
       setNodes(laidOut);
-      setEdges(nextEdges);
+      setEdges(graph.edges);
+      nodesRef.current = laidOut;
+      edgesRef.current = graph.edges;
+      onActivity();
     },
-    [setNodes, setEdges]
+    [conversationId, onActivity, setNodes, setEdges]
   );
 
   useEffect(() => {
-    fetch(apiUrl('/api/graph'))
-      .then((r) => r.json())
-      .then((g) => commit({ ...g, thread_id: null }))
-      .catch(console.error);
-  }, [commit]);
+    let active = true;
+    setNodes([]);
+    setEdges([]);
+    nodesRef.current = [];
+    edgesRef.current = [];
+    setSelectedId(null);
+    setGraphError('');
+    fitted.current = false;
+    if (!conversationId) return () => { active = false; };
+    apiGet(`/api/conversations/${conversationId}`)
+      .then((graph) => {
+        if (!active || conversationRef.current !== conversationId) return;
+        const laidOut = layout(graph.nodes, graph.edges, null);
+        nodesRef.current = laidOut;
+        edgesRef.current = graph.edges;
+        setNodes(laidOut);
+        setEdges(graph.edges);
+      })
+      .catch((error) => {
+        if (active) setGraphError(error.message);
+      });
+    return () => { active = false; };
+  }, [conversationId, setNodes, setEdges]);
 
   // Fit once on first load; later layouts never move the camera.
   useEffect(() => {
@@ -246,7 +259,21 @@ function Canvas() {
     };
   }, [getViewport, setViewport]);
 
-  const context = useMemo(() => ({ sendMessage, forkThread, deleteThread }), [sendMessage, forkThread, deleteThread]);
+  const updateConstraint = useCallback(
+    (threadId, method, path, body) => apiRequest(
+      method,
+      `/api/conversations/${conversationId}/threads/${threadId}/constraints${path}`,
+      body,
+    ).then((result) => {
+      if (conversationRef.current === conversationId) onActivity();
+      return result;
+    }),
+    [conversationId, onActivity],
+  );
+  const context = useMemo(
+    () => ({ sendMessage, forkThread, deleteThread, updateConstraint, conversationId }),
+    [sendMessage, forkThread, deleteThread, updateConstraint, conversationId],
+  );
 
   return (
     <CanvasContext.Provider value={context}>
@@ -285,7 +312,10 @@ function Canvas() {
           <CanvasControls />
         </ReactFlow>
       </div>
-      <NewThread onStart={startThread} />
+      {graphError && <p className="canvas-error" role="alert">{graphError}</p>}
+      {conversationId
+        ? <NewThread onStart={startThread} />
+        : <div className="canvas-empty">Choose a conversation or create a new chat.</div>}
       {selected && (
         <NodeDetailModal
           node={selected}
@@ -298,10 +328,160 @@ function Canvas() {
   );
 }
 
-export default function App() {
+function ConversationWorkspace({ user }) {
+  const [conversations, setConversations] = useState([]);
+  const [activeId, setActiveId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const refreshConversations = useCallback(async () => {
+    const result = await apiGet('/api/conversations');
+    setConversations(result.conversations);
+    return result.conversations;
+  }, []);
+  const noteActivity = useCallback(() => {
+    refreshConversations().catch((e) => setError(e.message));
+  }, [refreshConversations]);
+
+  useEffect(() => {
+    let active = true;
+    apiGet('/api/conversations')
+      .then(({ conversations: saved }) => {
+        if (!active) return;
+        setConversations(saved);
+        if (saved.length) setActiveId(saved[0].id);
+      })
+      .catch((e) => {
+        if (active) setError(e.message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const newConversation = async () => {
+    setError('');
+    try {
+      const { id, title, created_at, updated_at } = await apiPost('/api/conversations');
+      setConversations((items) => [{ id, title, created_at, updated_at }, ...items]);
+      setActiveId(id);
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const renameConversation = async (conversation) => {
+    const title = window.prompt('Rename conversation', conversation.title);
+    if (title === null || !title.trim() || title.trim() === conversation.title) return;
+    setError('');
+    try {
+      const { conversation: updated } = await apiRequest(
+        'PATCH',
+        `/api/conversations/${conversation.id}`,
+        { title: title.trim() },
+      );
+      setConversations((items) => items.map((item) => item.id === updated.id ? updated : item));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const removeConversation = async (conversation) => {
+    if (!window.confirm(`Delete "${conversation.title}" and all its branches?`)) return;
+    setError('');
+    try {
+      await apiRequest('DELETE', `/api/conversations/${conversation.id}`);
+      const remaining = conversations.filter((item) => item.id !== conversation.id);
+      setConversations(remaining);
+      if (activeId === conversation.id) setActiveId(remaining[0]?.id ?? null);
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const signOut = async () => {
+    const { error: signOutError } = await supabase.auth.signOut();
+    if (signOutError) setError(signOutError.message);
+  };
+
   return (
-    <ReactFlowProvider>
-      <Canvas />
-    </ReactFlowProvider>
+    <div className="workspace">
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <strong>Flowra</strong>
+          <button type="button" className="new-chat" onClick={newConversation}>＋ New chat</button>
+        </div>
+        <div className="conversation-list" aria-label="Saved conversations">
+          {loading && <p className="sidebar-hint">Loading conversations…</p>}
+          {!loading && !conversations.length && <p className="sidebar-hint">Your saved chats will appear here.</p>}
+          {conversations.map((conversation) => (
+            <div
+              className={`conversation-item${conversation.id === activeId ? ' active' : ''}`}
+              key={conversation.id}
+            >
+              <button
+                type="button"
+                className="conversation-select"
+                onClick={() => setActiveId(conversation.id)}
+                title={conversation.title}
+              >
+                {conversation.title}
+              </button>
+              <details className="conversation-menu">
+                <summary aria-label={`Actions for ${conversation.title}`}>⋯</summary>
+                <div className="menu-list">
+                  <button type="button" onClick={() => renameConversation(conversation)}>Rename</button>
+                  <button type="button" onClick={() => removeConversation(conversation)}>Delete</button>
+                </div>
+              </details>
+            </div>
+          ))}
+        </div>
+        <div className="sidebar-footer">
+          <span className="profile-email" title={user.email}>{user.email}</span>
+          <button type="button" className="ghost" onClick={signOut}>Sign out</button>
+        </div>
+      </aside>
+      <main className="workspace-main">
+        {error && <p className="workspace-error" role="alert">{error}</p>}
+        <ReactFlowProvider>
+          <Canvas conversationId={activeId} onActivity={noteActivity} />
+        </ReactFlowProvider>
+      </main>
+    </div>
+  );
+}
+
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false);
+      return undefined;
+    }
+    let active = true;
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) console.error(error);
+      setSession(data.session);
+      setLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  if (loading) return <div className="auth-loading" role="status">Loading Flowra…</div>;
+  if (!session) return <AuthPage />;
+  return (
+    <ConversationWorkspace user={session.user} />
   );
 }

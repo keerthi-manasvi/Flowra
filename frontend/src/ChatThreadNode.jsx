@@ -3,7 +3,7 @@ import { Handle, Position, useReactFlow, useStore } from '@xyflow/react';
 import Markdown from './Markdown.jsx';
 import './styles.css';
 
-// Provided by App: { sendMessage, forkThread, deleteThread } -> Promise. All reject with an Error on failure.
+// Provided by App: authenticated, conversation-scoped operations returning promises.
 export const CanvasContext = createContext(null);
 
 const REJECT_TAG = '[⚠️ AUDIT REJECTION:'; // must match backend main.REJECT_TAG
@@ -73,7 +73,7 @@ function Badge({ label, value, inherited, overridden, onSave, onRevoke }) {
 }
 
 function ChatThreadNode({ id, data }) {
-  const { sendMessage, forkThread, deleteThread } = useContext(CanvasContext);
+  const { sendMessage, forkThread, deleteThread, updateConstraint } = useContext(CanvasContext);
   const { updateNodeData } = useReactFlow(); // writes through App's onNodesChange -> canvas re-renders
   const low = useStore((s) => s.transform[2] < 0.45); // boolean, so the node only re-renders when it crosses the threshold
   const { title, messages, effective_constraints: eff, inherited_constraints: inh, overrides: ov } = data;
@@ -132,13 +132,7 @@ function ChatThreadNode({ id, data }) {
   // PUT/DELETE return the thread's full constraint state, which is exactly the node data shape.
   const call = (method, path, body) => {
     const p = queue.current.then(async () => {
-      const res = await fetch(`/api/threads/${id}/constraints${path}`, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: body && JSON.stringify(body),
-      });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(typeof out.detail === 'string' ? out.detail : res.statusText);
+      const out = await updateConstraint(id, method, path, body);
       updateNodeData(id, out);
     });
     queue.current = p.catch(() => {});

@@ -573,3 +573,164 @@ input.badge { width: 16ch; }
 
 .zoombar button { min-width: 32px; }
 .zooming .react-flow__node { pointer-events: none; }
+
+.workspace {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #f6f7f3;
+}
+
+.sidebar {
+  z-index: 20;
+  display: flex;
+  flex: 0 0 272px;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 14px 10px 10px;
+  color: #f6f7f3;
+  background: #242424;
+}
+
+.sidebar-brand { display: flex; flex-direction: column; gap: 14px; padding: 2px 4px 14px; }
+.sidebar-brand strong { font-size: 19px; }
+.sidebar .new-chat {
+  width: 100%;
+  padding: 9px 10px;
+  color: #f6f7f3;
+  text-align: left;
+  background: transparent;
+  border-color: #555;
+}
+.sidebar .new-chat:hover:not(:disabled),
+.conversation-item.active { background: #3a3a3a; }
+
+.conversation-list { flex: 1; min-height: 0; overflow: auto; }
+.sidebar-hint { margin: 10px 8px; color: #c4c4c4; font-size: 13px; }
+.conversation-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  margin: 2px 0;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+.conversation-select {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  padding: 7px 5px;
+  color: #f6f7f3;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border-color: transparent;
+}
+.conversation-select:hover:not(:disabled) { color: #f6f7f3; background: transparent; }
+.conversation-menu { position: relative; flex: none; }
+.conversation-menu summary {
+  padding: 0 7px;
+  color: #f6f7f3;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 5px;
+}
+.conversation-menu summary::-webkit-details-marker { display: none; }
+.conversation-menu .menu-list { top: 24px; }
+.sidebar-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 4px 0;
+  border-top: 1px solid #555;
+}
+.profile-email { min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-footer button { color: #f6f7f3; }
+
+.workspace-main { position: relative; flex: 1; min-width: 0; height: 100%; }
+.workspace-main .start { left: calc(50% + 136px); }
+.workspace-error,
+.canvas-error {
+  position: absolute;
+  z-index: 30;
+  top: 72px;
+  left: 50%;
+  max-width: min(600px, calc(100% - 32px));
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--danger);
+  background: var(--card);
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  transform: translateX(-50%);
+}
+.workspace-error { top: 8px; }
+.canvas-empty {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  padding: 10px 14px;
+  color: var(--muted);
+  background: var(--card);
+  border-radius: 8px;
+  transform: translate(-50%, -50%);
+}
+
+.auth-page,
+.auth-loading {
+  display: grid;
+  min-height: 100%;
+  place-items: center;
+  padding: 20px;
+  box-sizing: border-box;
+  background: #f0f1ee;
+}
+.auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(380px, 100%);
+  box-sizing: border-box;
+  padding: 28px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 32px rgba(31, 35, 40, 0.1);
+}
+.auth-card h1 { margin: 0; font-size: 26px; }
+.auth-card > p { margin: -8px 0 2px; color: var(--muted); }
+.auth-card label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; }
+.auth-card input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+}
+.auth-submit { padding: 10px; }
+.auth-switch { padding: 8px; }
+.auth-error,
+.auth-message { margin: 0 !important; font-size: 13px; }
+.auth-error { color: var(--danger) !important; }
+.auth-message { color: #1a7f37 !important; }
+
+@media (max-width: 700px) {
+  .sidebar { flex-basis: 210px; padding-right: 6px; padding-left: 6px; }
+  .workspace-main .start { left: calc(50% + 105px); width: min(480px, calc(100vw - 230px)); }
+}
+
+@media (max-width: 520px) {
+  .sidebar { flex-basis: 165px; }
+  .profile-email { display: none; }
+  .workspace-main .start { left: calc(50% + 82px); width: calc(100vw - 180px); }
+}
