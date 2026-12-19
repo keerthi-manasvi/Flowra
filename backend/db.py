@@ -53,7 +53,77 @@ CREATE TABLE edge_constraints (
 # Local overrides (JSONB object). Existing rows start with none.
 SCHEMA_V3 = "ALTER TABLE edge_constraints ADD COLUMN overrides JSONB NOT NULL DEFAULT '{}';"
 
-MIGRATIONS = [(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3)]
+def _migrate_v4(c):
+    """Create conversation ownership and assign existing thread trees to one account."""
+    c.execute("""
+        CREATE TABLE conversations (
+            id         TEXT PRIMARY KEY,
+            user_id    TEXT NOT NULL,
+            title      TEXT NOT NULL DEFAULT 'New conversation',
+            title_locked BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'utc'),
+            updated_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'utc'),
+            UNIQUE (id, user_id)
+        )
+    """)
+    c.execute("ALTER TABLE threads ADD COLUMN conversation_id TEXT")
+    c.execute("ALTER TABLE threads ADD COLUMN user_id TEXT")
+
+    has_threads = c.execute("SELECT EXISTS (SELECT 1 FROM threads) AS has_threads").fetchone()["has_threads"]
+    if has_threads:
+        owner_id = os.environ.get("LEGACY_OWNER_USER_ID", "").strip()
+        if not owner_id:
+            raise RuntimeError(
+                "LEGACY_OWNER_USER_ID is required to migrate existing threads. "
+                "Set it to the designated Supabase user's UUID and restart."
+            )
+        try:
+            owner_id = str(uuid.UUID(owner_id))
+        except ValueError as exc:
+            raise RuntimeError("LEGACY_OWNER_USER_ID must be a valid Supabase user UUID") from exc
+
+        c.execute(
+            "INSERT INTO conversations (id, user_id, title, created_at, updated_at) "
+            "SELECT id, %s, COALESCE(NULLIF(title, ''), 'Imported conversation'), created_at, created_at "
+            "FROM threads WHERE parent_id IS NULL",
+            (owner_id,),
+        )
+        c.execute("""
+            WITH RECURSIVE tree(id, root_id) AS (
+                SELECT id, id FROM threads WHERE parent_id IS NULL
+                UNION ALL
+                SELECT child.id, tree.root_id
+                FROM threads child JOIN tree ON child.parent_id = tree.id
+            )
+            UPDATE threads t
+            SET conversation_id = tree.root_id, user_id = %s
+            FROM tree
+            WHERE t.id = tree.id
+        """, (owner_id,))
+        unassigned = c.execute(
+            "SELECT count(*) AS n FROM threads WHERE conversation_id IS NULL"
+        ).fetchone()["n"]
+        if unassigned:
+            raise RuntimeError(
+                f"Cannot migrate {unassigned} thread(s) that are not reachable from a root thread."
+            )
+
+    c.execute("ALTER TABLE threads ALTER COLUMN conversation_id SET NOT NULL")
+    c.execute("ALTER TABLE threads ALTER COLUMN user_id SET NOT NULL")
+    c.execute("ALTER TABLE threads ADD CONSTRAINT uq_threads_id_conversation UNIQUE (id, conversation_id)")
+    c.execute(
+        "ALTER TABLE threads ADD CONSTRAINT fk_threads_conversation_owner "
+        "FOREIGN KEY (conversation_id, user_id) REFERENCES conversations(id, user_id) ON DELETE CASCADE"
+    )
+    c.execute(
+        "ALTER TABLE threads ADD CONSTRAINT fk_threads_parent_conversation "
+        "FOREIGN KEY (parent_id, conversation_id) REFERENCES threads(id, conversation_id)"
+    )
+    c.execute("CREATE INDEX idx_conversations_user_updated ON conversations(user_id, updated_at DESC)")
+    c.execute("CREATE INDEX idx_threads_conversation ON threads(conversation_id, seq)")
+
+
+MIGRATIONS = [(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3), (4, _migrate_v4)]
 
 TS = "to_char({0}, 'YYYY-MM-DD HH24:MI:SS')"
 
@@ -61,10 +131,13 @@ TS = "to_char({0}, 'YYYY-MM-DD HH24:MI:SS')"
 # seq is insertion order, so it breaks created_at ties (1-second resolution).
 ANCESTRY_SQL = """
 WITH RECURSIVE chain(id, parent_id, depth) AS (
-    SELECT id, parent_id, 0 FROM threads WHERE id = %s
+    SELECT id, parent_id, 0
+    FROM threads
+    WHERE id = %s AND conversation_id = %s AND user_id = %s
     UNION ALL
     SELECT t.id, t.parent_id, chain.depth + 1
     FROM threads t JOIN chain ON t.id = chain.parent_id
+    WHERE t.conversation_id = %s AND t.user_id = %s
 )
 SELECT m.role, m.content
 FROM chain JOIN messages m ON m.thread_id = chain.id
@@ -129,9 +202,12 @@ def init():
             " applied_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'utc'))"
         )
         applied = {r["version"] for r in c.execute("SELECT version FROM schema_migrations")}
-        for version, sql in MIGRATIONS:
+        for version, migration in MIGRATIONS:
             if version not in applied:
-                c.execute(sql)
+                if callable(migration):
+                    migration(c)
+                else:
+                    c.execute(migration)
                 c.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (version,))
 
 
@@ -146,67 +222,180 @@ def _edge(r):
     }
 
 
-def thread_exists(thread_id):
+def create_conversation(user_id, conversation_id=None):
+    conversation_id = conversation_id or uuid.uuid4().hex
     with db() as c:
-        return c.execute("SELECT 1 FROM threads WHERE id = %s", (thread_id,)).fetchone() is not None
+        return c.execute(
+            "INSERT INTO conversations (id, user_id) VALUES (%s, %s) "
+            "RETURNING id, title, "
+            f"{TS.format('created_at')} AS created_at, {TS.format('updated_at')} AS updated_at",
+            (conversation_id, user_id),
+        ).fetchone()
 
 
-def _append(c, thread_id, msgs):
+def list_conversations(user_id):
+    with db() as c:
+        return c.execute(
+            f"SELECT id, title, {TS.format('created_at')} AS created_at, "
+            f"{TS.format('updated_at')} AS updated_at FROM conversations "
+            "WHERE user_id = %s ORDER BY updated_at DESC, id",
+            (user_id,),
+        ).fetchall()
+
+
+def get_conversation(conversation_id, user_id):
+    with db() as c:
+        return c.execute(
+            f"SELECT id, title, {TS.format('created_at')} AS created_at, "
+            f"{TS.format('updated_at')} AS updated_at FROM conversations "
+            "WHERE id = %s AND user_id = %s",
+            (conversation_id, user_id),
+        ).fetchone()
+
+
+def rename_conversation(conversation_id, user_id, title):
+    with db() as c:
+        return c.execute(
+            "UPDATE conversations SET title = %s, title_locked = TRUE, updated_at = (now() AT TIME ZONE 'utc') "
+            "WHERE id = %s AND user_id = %s "
+            f"RETURNING id, title, {TS.format('created_at')} AS created_at, {TS.format('updated_at')} AS updated_at",
+            (title, conversation_id, user_id),
+        ).fetchone()
+
+
+def delete_conversation(conversation_id, user_id):
+    with db() as c:
+        if not c.execute(
+            "SELECT 1 FROM conversations WHERE id = %s AND user_id = %s FOR UPDATE",
+            (conversation_id, user_id),
+        ).fetchone():
+            return False
+        c.execute(
+            "DELETE FROM edge_constraints e USING threads t "
+            "WHERE e.child_id = t.id AND t.conversation_id = %s AND t.user_id = %s",
+            (conversation_id, user_id),
+        )
+        return c.execute(
+            "DELETE FROM conversations WHERE id = %s AND user_id = %s",
+            (conversation_id, user_id),
+        ).rowcount > 0
+
+
+def thread_exists(thread_id, conversation_id, user_id):
+    with db() as c:
+        return c.execute(
+            "SELECT 1 FROM threads WHERE id = %s AND conversation_id = %s AND user_id = %s",
+            (thread_id, conversation_id, user_id),
+        ).fetchone() is not None
+
+
+def _append(c, thread_id, conversation_id, user_id, msgs):
+    if not c.execute(
+        "SELECT 1 FROM threads WHERE id = %s AND conversation_id = %s AND user_id = %s FOR UPDATE",
+        (thread_id, conversation_id, user_id),
+    ).fetchone():
+        return False
     with c.cursor() as cur:
         cur.executemany(
             "INSERT INTO messages (id, thread_id, role, content) VALUES (%s, %s, %s, %s)",
             [(uuid.uuid4().hex, thread_id, role, text) for role, text in msgs],
         )
-    c.execute(
-        "UPDATE threads SET title = left(%s, 60) WHERE id = %s AND title = ''",
-        (msgs[0][1], thread_id),
-    )
+    if msgs:
+        c.execute(
+            "UPDATE threads SET title = left(%s, 60) WHERE id = %s AND title = ''",
+            (msgs[0][1], thread_id),
+        )
+        c.execute(
+            "UPDATE conversations c SET title = left(%s, 60), updated_at = (now() AT TIME ZONE 'utc') "
+            "FROM threads t WHERE t.id = %s AND t.conversation_id = c.id "
+            "AND t.user_id = c.user_id AND t.parent_id IS NULL AND c.id = %s "
+            "AND c.user_id = %s AND c.title_locked = FALSE AND t.title = left(%s, 60)",
+            (msgs[0][1], thread_id, conversation_id, user_id, msgs[0][1]),
+        )
+    else:
+        c.execute(
+            "UPDATE conversations SET updated_at = (now() AT TIME ZONE 'utc') WHERE id = %s AND user_id = %s",
+            (conversation_id, user_id),
+        )
+    return True
 
 
-def create_thread(thread_id, parent_id, msgs=(), edge=None):
+def create_thread(thread_id, parent_id, msgs=(), edge=None, conversation_id=None, user_id=None):
     """Insert a thread, its edge ({"effective_constraints", "summary"} of the parent, stored as the
     fork's inherited set, overrides empty) and first messages in one transaction."""
     with db() as c:
-        c.execute("INSERT INTO threads (id, parent_id) VALUES (%s, %s)", (thread_id, parent_id))
+        c.execute(
+            "INSERT INTO threads (id, parent_id, conversation_id, user_id) VALUES (%s, %s, %s, %s)",
+            (thread_id, parent_id, conversation_id, user_id),
+        )
         if edge:
             c.execute(
                 "INSERT INTO edge_constraints (child_id, parent_id, constraints, summary) VALUES (%s, %s, %s, %s)",
                 (thread_id, parent_id, Jsonb(edge["effective_constraints"]), edge["summary"]),
             )
         if msgs:
-            _append(c, thread_id, msgs)
+            _append(c, thread_id, conversation_id, user_id, msgs)
+        else:
+            c.execute(
+                "UPDATE conversations SET updated_at = (now() AT TIME ZONE 'utc') "
+                "WHERE id = %s AND user_id = %s",
+                (conversation_id, user_id),
+            )
 
 
-def add_messages(thread_id, msgs):
+def add_messages(thread_id, conversation_id, user_id, msgs):
     """Append (role, content) pairs atomically."""
     with db() as c:
-        _append(c, thread_id, msgs)
+        return _append(c, thread_id, conversation_id, user_id, msgs)
 
 
-def delete_thread(thread_id):
+def delete_thread(thread_id, conversation_id, user_id):
     """Delete a thread and all its descendants in one transaction. False if it doesn't exist.
     threads.parent_id has no ON DELETE CASCADE, so the subtree is selected explicitly; messages
     cascade from threads. Edge rows are removed first because edge_constraints.parent_id has no
     cascade either and PostgreSQL may check it before the child_id cascade has run."""
-    subtree = (
-        "WITH RECURSIVE sub(id) AS (SELECT %s::text UNION ALL"
-        " SELECT t.id FROM threads t JOIN sub ON t.parent_id = sub.id)"
-    )
     with db() as c:
-        c.execute(f"{subtree} DELETE FROM edge_constraints WHERE child_id IN (SELECT id FROM sub)", (thread_id,))
-        return c.execute(f"{subtree} DELETE FROM threads WHERE id IN (SELECT id FROM sub)", (thread_id,)).rowcount > 0
+        if not c.execute(
+            "SELECT 1 FROM threads WHERE id = %s AND conversation_id = %s AND user_id = %s",
+            (thread_id, conversation_id, user_id),
+        ).fetchone():
+            return False
+        c.execute(
+            "WITH RECURSIVE sub(id) AS ("
+            " SELECT id FROM threads WHERE id = %s AND conversation_id = %s AND user_id = %s"
+            " UNION ALL SELECT t.id FROM threads t JOIN sub ON t.parent_id = sub.id"
+            " WHERE t.conversation_id = %s AND t.user_id = %s"
+            ") DELETE FROM edge_constraints WHERE child_id IN (SELECT id FROM sub)",
+            (thread_id, conversation_id, user_id, conversation_id, user_id),
+        )
+        deleted = c.execute(
+            "WITH RECURSIVE sub(id) AS ("
+            " SELECT id FROM threads WHERE id = %s AND conversation_id = %s AND user_id = %s"
+            " UNION ALL SELECT t.id FROM threads t JOIN sub ON t.parent_id = sub.id"
+            " WHERE t.conversation_id = %s AND t.user_id = %s"
+            ") DELETE FROM threads WHERE id IN (SELECT id FROM sub)",
+            (thread_id, conversation_id, user_id, conversation_id, user_id),
+        ).rowcount > 0
+        if deleted:
+            c.execute(
+                "UPDATE conversations SET updated_at = (now() AT TIME ZONE 'utc') "
+                "WHERE id = %s AND user_id = %s",
+                (conversation_id, user_id),
+            )
+        return deleted
 
 
-def get_thread_messages(thread_id):
+def get_thread_messages(thread_id, conversation_id, user_id):
     with db() as c:
         return c.execute(
-            f"SELECT id, role, content, {TS.format('created_at')} AS created_at"
-            " FROM messages WHERE thread_id = %s ORDER BY seq",
-            (thread_id,),
+            f"SELECT m.id, m.role, m.content, {TS.format('m.created_at')} AS created_at"
+            " FROM messages m JOIN threads t ON t.id = m.thread_id "
+            "WHERE m.thread_id = %s AND t.conversation_id = %s AND t.user_id = %s ORDER BY m.seq",
+            (thread_id, conversation_id, user_id),
         ).fetchall()
 
 
-def all_threads():
+def all_threads(conversation_id, user_id):
     """Every thread, oldest first, each with its ordered `messages` list and `edge` (None for roots)."""
     with db() as c:
         threads = [
@@ -214,12 +403,17 @@ def all_threads():
             for r in c.execute(
                 f"SELECT t.id, t.parent_id, t.title, {TS.format('t.created_at')} AS created_at,"
                 " e.constraints, e.overrides, e.summary"
-                " FROM threads t LEFT JOIN edge_constraints e ON e.child_id = t.id ORDER BY t.seq"
+                " FROM threads t LEFT JOIN edge_constraints e ON e.child_id = t.id "
+                "WHERE t.conversation_id = %s AND t.user_id = %s ORDER BY t.seq",
+                (conversation_id, user_id),
             )
         ]
         by_id = {t["id"]: t for t in threads}
         for m in c.execute(
-            f"SELECT id, thread_id, role, content, {TS.format('created_at')} AS created_at FROM messages ORDER BY seq"
+            f"SELECT m.id, m.thread_id, m.role, m.content, {TS.format('m.created_at')} AS created_at "
+            "FROM messages m JOIN threads t ON t.id = m.thread_id "
+            "WHERE t.conversation_id = %s AND t.user_id = %s ORDER BY m.seq",
+            (conversation_id, user_id),
         ):
             by_id[m["thread_id"]]["messages"].append(
                 {k: m[k] for k in ("id", "role", "content", "created_at")}
@@ -227,37 +421,53 @@ def all_threads():
     return threads
 
 
-def get_thread_ancestry(thread_id):
+def get_thread_ancestry(thread_id, conversation_id, user_id):
     """Root-thread messages ... this thread's messages, as [{"role", "content"}, ...].
 
     Returns [] for an unknown or None thread_id, so callers can pass a parent_id directly.
     """
     with db() as c:
-        return c.execute(ANCESTRY_SQL, (thread_id,)).fetchall()
+        return c.execute(
+            ANCESTRY_SQL,
+            (thread_id, conversation_id, user_id, conversation_id, user_id),
+        ).fetchall()
 
 
-def get_edge(thread_id):
+def get_edge(thread_id, conversation_id, user_id):
     """Constraint state + summary for a forked thread, None for a root thread."""
     with db() as c:
-        r = c.execute("SELECT * FROM edge_constraints WHERE child_id = %s", (thread_id,)).fetchone()
-    return r and _edge(r)
-
-
-def _update(child_id, expr, arg):
-    # `expr` is a constant from this module; the single UPDATE ... RETURNING is atomic (the row is
-    # locked), so concurrent writers can't lose updates.
-    with db() as c:
         r = c.execute(
-            f"UPDATE edge_constraints SET overrides = {expr} WHERE child_id = %s RETURNING *", (arg, child_id)
+            "SELECT e.* FROM edge_constraints e JOIN threads t ON t.id = e.child_id "
+            "WHERE e.child_id = %s AND t.conversation_id = %s AND t.user_id = %s",
+            (thread_id, conversation_id, user_id),
         ).fetchone()
     return r and _edge(r)
 
 
-def set_override(child_id, patch):
+def _update(child_id, conversation_id, user_id, expr, arg):
+    # `expr` is a constant from this module; the single UPDATE ... RETURNING is atomic (the row is
+    # locked), so concurrent writers can't lose updates.
+    with db() as c:
+        r = c.execute(
+            "UPDATE edge_constraints e SET overrides = " + expr + " "
+            "FROM threads t WHERE e.child_id = %s AND t.id = e.child_id "
+            "AND t.conversation_id = %s AND t.user_id = %s RETURNING e.*",
+            (arg, child_id, conversation_id, user_id),
+        ).fetchone()
+        if r:
+            c.execute(
+                "UPDATE conversations SET updated_at = (now() AT TIME ZONE 'utc') "
+                "WHERE id = %s AND user_id = %s",
+                (conversation_id, user_id),
+            )
+    return r and _edge(r)
+
+
+def set_override(child_id, conversation_id, user_id, patch):
     """Merge {field: value} into a fork's overrides (arrays replace). None if the thread has no parent edge."""
-    return _update(child_id, "overrides || %s", Jsonb(patch))
+    return _update(child_id, conversation_id, user_id, "e.overrides || %s", Jsonb(patch))
 
 
-def revoke_override(child_id, field):
+def revoke_override(child_id, conversation_id, user_id, field):
     """Drop one field from a fork's overrides. None if the thread has no parent edge."""
-    return _update(child_id, "overrides - %s::text", field)
+    return _update(child_id, conversation_id, user_id, "e.overrides - %s::text", field)

@@ -8,11 +8,12 @@ from typing import Annotated, Literal
 
 import openai
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+import auth
 import db
 
 load_dotenv(override=True)  # backend/.env
@@ -28,6 +29,16 @@ client = openai.OpenAI(
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20_000)]
 
 REJECT_TAG = "[⚠️ AUDIT REJECTION:"  # the frontend matches this exact prefix
+
+CHAT_FORMAT_PROMPT = (
+    "Your messages are conversational replies to the user, not HTTP responses from the application "
+    "they may be building. Requirements for the application's HTTP response bodies apply only to "
+    "those API responses, not to your chat replies. Unless the user explicitly requests JSON for "
+    "your reply, explain and refuse in plain prose, not JSON or a JSON code block. When refusing "
+    "because a request conflicts with a security requirement or active constraint, name the "
+    "conflicting request and rule, briefly explain why, and offer a compliant alternative; do not "
+    "respond with only a generic apology or refusal."
+)
 
 COMPRESS_PROMPT = """You distill a conversation so a forked branch can continue without the full transcript.
 Reply with a JSON object only:
@@ -71,17 +82,23 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan)
 
+DEFAULT_ORIGINS = [
+    "https://flowra-jade.vercel.app",
+    "https://flowra-git-main-manju-9fac.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("FRONTEND_ORIGINS", ",".join(DEFAULT_ORIGINS)).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://flowra-jade.vercel.app",
-        "https://flowra-git-main-manju-9fac.vercel.app",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_origin_regex=r"^https://flowra(-[a-z0-9-]+)?\.vercel\.app$",
+    allow_origins=allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -101,26 +118,31 @@ def health():
 class NewThread(BaseModel):
     id: str | None = None
     parent_id: str | None = None
-    content: Text | None = None  # omitted -> empty fork (still one compress() call when forking)
+    content: Text | None = None
 
 
 class NewMessage(BaseModel):
     content: Text
 
 
+class ConversationTitle(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+
+
 class ArchitecturalConstraints(BaseModel):
     language: str | None = None
     database: str | None = None
-    style_rules: list[str] = []
+    style_rules: list[str] = Field(default_factory=list)
 
 
 class Override(ArchitecturalConstraints):
     model_config = ConfigDict(extra="forbid")  # API accepts only the supported fields
 
 
-def graph():
-    threads = db.all_threads()
+def graph(conversation_id, user_id):
+    threads = db.all_threads(conversation_id, user_id)
     return {
+        "conversation_id": conversation_id,
         "nodes": [
             {
                 "id": t["id"],
@@ -158,18 +180,21 @@ def llm(messages, **kwargs):
     return text
 
 
-def context(thread_id):
+def context(thread_id, conversation_id, user_id):
     """(history, edge) for a thread. Forks see only their own turns; the parent arrives compressed via edge."""
-    edge = db.get_edge(thread_id)
+    edge = db.get_edge(thread_id, conversation_id, user_id)
     if not edge:
-        return db.get_thread_ancestry(thread_id), None
-    return [{"role": m["role"], "content": m["content"]} for m in db.get_thread_messages(thread_id)], edge
+        return db.get_thread_ancestry(thread_id, conversation_id, user_id), None
+    return [
+        {"role": m["role"], "content": m["content"]}
+        for m in db.get_thread_messages(thread_id, conversation_id, user_id)
+    ], edge
 
 
-def compress(parent_id):
+def compress(parent_id, conversation_id, user_id):
     """Fork-time: summarise the parent's context and extract its constraints. The parent's EFFECTIVE
     constraints (inherited + overrides) are inherited as-is; extraction only fills unset fields."""
-    history, edge = context(parent_id)
+    history, edge = context(parent_id, conversation_id, user_id)
     inherited = edge["effective_constraints"] if edge else {}
     payload = {"active_constraints": inherited, "prior_summary": edge["summary"] if edge else "", "conversation": history}
     raw = llm(
@@ -192,8 +217,10 @@ def inherit(edge):
         for k, v in edge["effective_constraints"].items() if v
     )
     return (
+        f"{CHAT_FORMAT_PROMPT}\n\n"
         f"BINDING ARCHITECTURAL CONSTRAINTS:\n{rules or '- none'}\n\n"
-        "If user requests conflict with these constraints, explicitly raise an architectural conflict error.\n\n"
+        "If a request conflicts with these constraints, do not provide the conflicting instructions. "
+        "Explain the specific conflict in plain language and offer a safe alternative.\n\n"
         f"Compressed parent context:\n{edge['summary'] or '(empty)'}"
     )
 
@@ -235,9 +262,12 @@ def validate(text, constraints):
 
 def complete(history, edge=None):
     """One LLM turn; forks get the effective constraints injected first and the reply validated."""
-    if not edge:
-        return llm(history)
-    return validate(llm([{"role": "system", "content": inherit(edge)}] + history), edge["effective_constraints"])
+    system_prompt = inherit(edge) if edge else CHAT_FORMAT_PROMPT
+    constraints = edge["effective_constraints"] if edge else {}
+    return validate(
+        llm([{"role": "system", "content": system_prompt}] + history),
+        constraints,
+    )
 
 
 def constraint_state(thread_id, edge):
@@ -246,69 +276,205 @@ def constraint_state(thread_id, edge):
     return {"thread_id": thread_id, **edge}
 
 
-# Plain `def` routes: FastAPI runs them in a threadpool, so the blocking SDK and sqlite
-# calls never stall the event loop.
+# Plain `def` routes: FastAPI runs them in a threadpool, so blocking SDK and database calls
+# do not stall the event loop.
 
 
-@app.get("/api/graph")
-def get_graph():
-    return graph()
+def require_conversation(conversation_id, user):
+    conversation = db.get_conversation(conversation_id, user.id)
+    if not conversation:
+        raise HTTPException(404, "conversation not found")
+    return conversation
 
 
-@app.post("/api/threads", status_code=201)
-def create_thread(body: NewThread):
-    if body.parent_id and not db.thread_exists(body.parent_id):
+def create_thread_for_user(conversation_id, body, user):
+    require_conversation(conversation_id, user)
+    if body.parent_id and not db.thread_exists(body.parent_id, conversation_id, user.id):
         raise HTTPException(404, "parent thread not found")
 
     thread_id = body.id or uuid.uuid4().hex
-    edge = compress(body.parent_id) if body.parent_id else None
-
+    edge = compress(body.parent_id, conversation_id, user.id) if body.parent_id else None
     msgs = []
     if body.content:
-        # Pass edge directly
         reply = complete([{"role": "user", "content": body.content}], edge)
         msgs = [("user", body.content), ("assistant", reply)]
 
     try:
-        db.create_thread(thread_id, body.parent_id, msgs, edge)
+        db.create_thread(
+            thread_id,
+            body.parent_id,
+            msgs,
+            edge,
+            conversation_id=conversation_id,
+            user_id=user.id,
+        )
     except db.IntegrityError:
-        raise HTTPException(409, "thread id already exists")
+        raise HTTPException(409, "thread id already exists or parent is invalid")
 
     return {
         "thread_id": thread_id,
-        "messages": db.get_thread_messages(thread_id),
-        **graph()
+        "messages": db.get_thread_messages(thread_id, conversation_id, user.id),
+        **graph(conversation_id, user.id),
     }
 
 
-@app.post("/api/threads/{thread_id}/messages", status_code=201)
-def post_message(thread_id: str, body: NewMessage):
-    if not db.thread_exists(thread_id):
+def append_to_thread(conversation_id, thread_id, content, user):
+    if not db.thread_exists(thread_id, conversation_id, user.id):
         raise HTTPException(404, "thread not found")
-
-    # The user message and the reply are saved together, so a failed LLM call leaves no dangling user turn.
-    history, edge = context(thread_id)
-    reply = complete(history + [{"role": "user", "content": body.content}], edge)
-    db.add_messages(thread_id, [("user", body.content), ("assistant", reply)])
-
-    return {"thread_id": thread_id, "messages": db.get_thread_messages(thread_id), **graph()}
-
-
-@app.delete("/api/threads/{thread_id}")
-def delete_thread(thread_id: str):
-    if not db.delete_thread(thread_id):
+    history, edge = context(thread_id, conversation_id, user.id)
+    reply = complete(history + [{"role": "user", "content": content}], edge)
+    if not db.add_messages(
+        thread_id,
+        conversation_id,
+        user.id,
+        [("user", content), ("assistant", reply)],
+    ):
         raise HTTPException(404, "thread not found")
-    return graph()
+    return {
+        "thread_id": thread_id,
+        "messages": db.get_thread_messages(thread_id, conversation_id, user.id),
+        **graph(conversation_id, user.id),
+    }
 
 
-@app.put("/api/threads/{thread_id}/constraints")
-def override(thread_id: str, body: Override):
+@app.get("/api/auth/me")
+def auth_me(user: auth.User = Depends(auth.current_user)):
+    return {"id": user.id, "email": user.email}
+
+
+@app.post("/api/conversations", status_code=201)
+def create_conversation(user: auth.User = Depends(auth.current_user)):
+    return db.create_conversation(user.id)
+
+
+@app.get("/api/conversations")
+def list_conversations(user: auth.User = Depends(auth.current_user)):
+    return {"conversations": db.list_conversations(user.id)}
+
+
+@app.get("/api/conversations/{conversation_id}")
+def get_conversation(conversation_id: str, user: auth.User = Depends(auth.current_user)):
+    conversation = require_conversation(conversation_id, user)
+    return {"conversation": conversation, **graph(conversation_id, user.id)}
+
+
+@app.patch("/api/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str,
+    body: ConversationTitle,
+    user: auth.User = Depends(auth.current_user),
+):
+    conversation = db.rename_conversation(conversation_id, user.id, body.title)
+    if not conversation:
+        raise HTTPException(404, "conversation not found")
+    return {"conversation": conversation}
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str, user: auth.User = Depends(auth.current_user)):
+    if not db.delete_conversation(conversation_id, user.id):
+        raise HTTPException(404, "conversation not found")
+    return {"deleted": True}
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def get_conversation_messages(conversation_id: str, user: auth.User = Depends(auth.current_user)):
+    require_conversation(conversation_id, user)
+    threads = db.all_threads(conversation_id, user.id)
+    return {
+        "messages": [
+            {"thread_id": thread["id"], **message}
+            for thread in threads
+            for message in thread["messages"]
+        ]
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/messages", status_code=201)
+def post_conversation_message(
+    conversation_id: str,
+    body: NewMessage,
+    user: auth.User = Depends(auth.current_user),
+):
+    return create_thread_for_user(
+        conversation_id,
+        NewThread(content=body.content),
+        user,
+    )
+
+
+@app.post("/api/conversations/{conversation_id}/threads", status_code=201)
+def create_thread(
+    conversation_id: str,
+    body: NewThread,
+    user: auth.User = Depends(auth.current_user),
+):
+    return create_thread_for_user(conversation_id, body, user)
+
+
+@app.get("/api/conversations/{conversation_id}/threads/{thread_id}/messages")
+def get_thread_messages(
+    conversation_id: str,
+    thread_id: str,
+    user: auth.User = Depends(auth.current_user),
+):
+    if not db.thread_exists(thread_id, conversation_id, user.id):
+        raise HTTPException(404, "thread not found")
+    return {
+        "thread_id": thread_id,
+        "messages": db.get_thread_messages(thread_id, conversation_id, user.id),
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/threads/{thread_id}/messages", status_code=201)
+def post_message(
+    conversation_id: str,
+    thread_id: str,
+    body: NewMessage,
+    user: auth.User = Depends(auth.current_user),
+):
+    return append_to_thread(conversation_id, thread_id, body.content, user)
+
+
+@app.delete("/api/conversations/{conversation_id}/threads/{thread_id}")
+def delete_thread(
+    conversation_id: str,
+    thread_id: str,
+    user: auth.User = Depends(auth.current_user),
+):
+    if not db.delete_thread(thread_id, conversation_id, user.id):
+        raise HTTPException(404, "thread not found")
+    return graph(conversation_id, user.id)
+
+
+@app.put("/api/conversations/{conversation_id}/threads/{thread_id}/constraints")
+def override(
+    conversation_id: str,
+    thread_id: str,
+    body: Override,
+    user: auth.User = Depends(auth.current_user),
+):
     patch = body.model_dump(exclude_unset=True)
     if not patch or None in patch.values():
         raise HTTPException(422, "send at least one non-null supported field")
-    return constraint_state(thread_id, db.set_override(thread_id, patch))
+    edge = db.set_override(thread_id, conversation_id, user.id, patch)
+    if edge is None:
+        if not db.thread_exists(thread_id, conversation_id, user.id):
+            raise HTTPException(404, "thread not found")
+        raise HTTPException(404, "thread has no parent edge")
+    return constraint_state(thread_id, edge)
 
 
-@app.delete("/api/threads/{thread_id}/constraints/{field}")
-def revoke(thread_id: str, field: Literal["language", "database", "style_rules"]):
-    return constraint_state(thread_id, db.revoke_override(thread_id, field))
+@app.delete("/api/conversations/{conversation_id}/threads/{thread_id}/constraints/{field}")
+def revoke(
+    conversation_id: str,
+    thread_id: str,
+    field: Literal["language", "database", "style_rules"],
+    user: auth.User = Depends(auth.current_user),
+):
+    edge = db.revoke_override(thread_id, conversation_id, user.id, field)
+    if edge is None:
+        if not db.thread_exists(thread_id, conversation_id, user.id):
+            raise HTTPException(404, "thread not found")
+        raise HTTPException(404, "thread has no parent edge")
+    return constraint_state(thread_id, edge)
