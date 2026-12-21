@@ -42,12 +42,14 @@ function NewThread({ onStart }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [collapsed, setCollapsed] = useState(false);
   const field = useRef(null);
 
   useEffect(() => {
+    if (!field.current) return;
     field.current.style.height = 'auto'; // also shrinks it back after a send
     field.current.style.height = `${field.current.scrollHeight}px`;
-  }, [text]);
+  }, [text, collapsed]);
 
   const submit = async () => {
     const value = text.trim();
@@ -65,28 +67,48 @@ function NewThread({ onStart }) {
   };
 
   return (
-    <div className="start">
-      <div className="start-bar">
-        <textarea
-          ref={field}
-          rows={1}
-          value={text}
-          disabled={busy}
-          placeholder="Start a new conversation..."
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              submit();
-            }
-          }}
-        />
-        <button type="button" className="primary" onClick={submit} disabled={busy || !text.trim()}>
-          {busy ? 'Starting…' : 'Start'}
+    <section className={`start${collapsed ? ' is-collapsed' : ''}`} aria-label="Start a new conversation">
+      <div className={`start-bar${collapsed ? ' start-bar-collapsed' : ''}`} id="new-thread-composer">
+        {collapsed ? (
+          <span>{busy ? 'Starting…' : text.trim() ? 'Draft saved' : 'New conversation'}</span>
+        ) : (
+          <textarea
+            ref={field}
+            rows={1}
+            value={text}
+            disabled={busy}
+            placeholder="Start a new conversation..."
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+        )}
+        <button
+          type="button"
+          className="start-toggle"
+          aria-label={collapsed ? 'Expand new conversation bar' : 'Minimize new conversation bar'}
+          aria-controls="new-thread-composer"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((value) => !value)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            {collapsed
+              ? <path d="M12 5v14m-7-7h14" />
+              : <path d="M5 12h14" />}
+          </svg>
         </button>
+        {!collapsed && (
+          <button type="button" className="primary" onClick={submit} disabled={busy || !text.trim()}>
+            {busy ? 'Starting…' : 'Start'}
+          </button>
+        )}
       </div>
       {error && <p className="start-error" role="alert">{error}</p>}
-    </div>
+    </section>
   );
 }
 
@@ -277,53 +299,49 @@ function Canvas({ conversationId, onActivity }) {
 
   return (
     <CanvasContext.Provider value={context}>
-      <div
-        ref={wrap}
-        style={{
-          width: '100%',
-          height: '100%',
-        }}
-      >
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          preventScrolling={false}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onNodeClick={onNodeClick}
-          defaultEdgeOptions={edgeOptions}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          elementsSelectable={false}
-          deleteKeyCode={null}
-          minZoom={0.2}
-          maxZoom={2}
-          panOnScroll
-          panOnScrollSpeed={1.5}
-          onlyRenderVisibleElements
-          zoomOnScroll={false}
-          panOnDrag={[1, 2]}
-          colorMode="system"
-          proOptions={{ hideAttribution: true }}
-        >
-          <Background gap={24} />
-
+      <div className="canvas-shell">
+        {conversationId && <NewThread onStart={startThread} />}
+        {graphError && <p className="canvas-error" role="alert">{graphError}</p>}
+        <div ref={wrap} className="canvas-viewport">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            preventScrolling={false}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onNodeClick={onNodeClick}
+            defaultEdgeOptions={edgeOptions}
+            nodesDraggable={false}
+            nodesConnectable={false}
+            elementsSelectable={false}
+            deleteKeyCode={null}
+            minZoom={0.2}
+            maxZoom={2}
+            panOnScroll
+            panOnScrollSpeed={1.5}
+            onlyRenderVisibleElements
+            zoomOnScroll={false}
+            panOnDrag={[1, 2]}
+            colorMode="system"
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background gap={24} />
+          </ReactFlow>
+        </div>
+        <div className="canvas-controls-dock">
           <CanvasControls />
-        </ReactFlow>
+        </div>
+        {!conversationId && <div className="canvas-empty">Choose a conversation or create a new chat.</div>}
+        {selected && (
+          <NodeDetailModal
+            node={selected}
+            onClose={() => setSelectedId(null)}
+            onFork={forkThread}
+            onSelect={focusNode}
+          />
+        )}
       </div>
-      {graphError && <p className="canvas-error" role="alert">{graphError}</p>}
-      {conversationId
-        ? <NewThread onStart={startThread} />
-        : <div className="canvas-empty">Choose a conversation or create a new chat.</div>}
-      {selected && (
-        <NodeDetailModal
-          node={selected}
-          onClose={() => setSelectedId(null)}
-          onFork={forkThread}
-          onSelect={focusNode}
-        />
-      )}
     </CanvasContext.Provider>
   );
 }
@@ -332,6 +350,9 @@ function ConversationWorkspace({ user }) {
   const { signOut: authSignOut } = useAuth();
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    window.matchMedia('(max-width: 700px)').matches,
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -367,6 +388,7 @@ function ConversationWorkspace({ user }) {
       const { id, title, created_at, updated_at } = await apiPost('/api/conversations');
       setConversations((items) => [{ id, title, created_at, updated_at }, ...items]);
       setActiveId(id);
+      if (window.matchMedia('(max-width: 700px)').matches) setSidebarCollapsed(true);
     } catch (e) {
       setError(e.message);
     }
@@ -410,12 +432,35 @@ function ConversationWorkspace({ user }) {
   };
 
   return (
-    <div className="workspace">
-      <aside className="sidebar">
-        <div className="sidebar-brand">
+    <div className={`workspace${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
+      {!sidebarCollapsed && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close sidebar"
+          onClick={() => setSidebarCollapsed(true)}
+        />
+      )}
+      <aside className="sidebar" id="workspace-sidebar" hidden={sidebarCollapsed}>
+        <div className="sidebar-header">
           <strong>Flowra</strong>
-          <button type="button" className="new-chat" onClick={newConversation}>＋ New chat</button>
+          <div className="sidebar-header-actions">
+            <button
+              type="button"
+              className="sidebar-toggle"
+              aria-label="Collapse sidebar"
+              aria-controls="workspace-sidebar"
+              aria-expanded="true"
+              onClick={() => setSidebarCollapsed(true)}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+                <path d="M9 5v14m6-10-2.5 3L15 15" />
+              </svg>
+            </button>
+          </div>
         </div>
+        <button type="button" className="new-chat" onClick={newConversation}>＋ New chat</button>
         <div className="conversation-list" aria-label="Saved conversations">
           {loading && <p className="sidebar-hint">Loading conversations…</p>}
           {!loading && !conversations.length && <p className="sidebar-hint">Your saved chats will appear here.</p>}
@@ -427,7 +472,10 @@ function ConversationWorkspace({ user }) {
               <button
                 type="button"
                 className="conversation-select"
-                onClick={() => setActiveId(conversation.id)}
+                onClick={() => {
+                  setActiveId(conversation.id);
+                  if (window.matchMedia('(max-width: 700px)').matches) setSidebarCollapsed(true);
+                }}
                 title={conversation.title}
               >
                 {conversation.title}
@@ -448,6 +496,21 @@ function ConversationWorkspace({ user }) {
         </div>
       </aside>
       <main className="workspace-main">
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="sidebar-reopen"
+            aria-label="Open sidebar"
+            aria-controls="workspace-sidebar"
+            aria-expanded="false"
+            onClick={() => setSidebarCollapsed(false)}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+              <path d="M9 5v14m6-10-2.5 3L15 15" />
+            </svg>
+          </button>
+        )}
         {error && <p className="workspace-error" role="alert">{error}</p>}
         <ReactFlowProvider>
           <Canvas conversationId={activeId} onActivity={noteActivity} />

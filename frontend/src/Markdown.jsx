@@ -26,10 +26,19 @@ function Pre({ children }) {
   );
 }
 
+function Table({ children }) {
+  return (
+    <div className="table-scroll">
+      <table>{children}</table>
+    </div>
+  );
+}
+
 const remark = [remarkGfm];
 // Include rehypeRaw and rehypeSanitize alongside rehypeHighlight
 const rehype = [rehypeRaw, rehypeSanitize, rehypeHighlight];
-const components = { pre: Pre };
+const components = { pre: Pre, table: Table };
+const compactComponents = { table: Table };
 
 // compact = canvas card: plain Markdown, no highlighter or code header.
 export default function Markdown({ children, compact }) {
@@ -38,7 +47,7 @@ export default function Markdown({ children, compact }) {
       <ReactMarkdown
         remarkPlugins={remark}
         rehypePlugins={compact ? [rehypeRaw, rehypeSanitize] : rehype}
-        components={compact ? undefined : components}
+        components={compact ? compactComponents : components}
       >
         {children}
       </ReactMarkdown>
