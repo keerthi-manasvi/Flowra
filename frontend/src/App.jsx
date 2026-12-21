@@ -14,9 +14,9 @@ import '@xyflow/react/dist/style.css';
 import ChatThreadNode, { CanvasContext } from './ChatThreadNode.jsx';
 import { layout } from './layout.js';
 import NodeDetailModal from './NodeDetailModal.jsx';
-import AuthPage from './AuthPage.jsx';
 import { apiGet, apiPost, apiRequest } from './api.js';
-import { supabase } from './supabase.js';
+import { AuthProvider, useAuth } from './AuthContext.jsx';
+import ProtectedRoute from './ProtectedRoute.jsx';
 
 const nodeTypes = { chatThread: ChatThreadNode };
 const edgeOptions = { type: 'default', markerEnd: { type: MarkerType.ArrowClosed } };
@@ -329,6 +329,7 @@ function Canvas({ conversationId, onActivity }) {
 }
 
 function ConversationWorkspace({ user }) {
+  const { signOut: authSignOut } = useAuth();
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -401,8 +402,11 @@ function ConversationWorkspace({ user }) {
   };
 
   const signOut = async () => {
-    const { error: signOutError } = await supabase.auth.signOut();
-    if (signOutError) setError(signOutError.message);
+    try {
+      await authSignOut();
+    } catch (signOutError) {
+      setError(signOutError.message);
+    }
   };
 
   return (
@@ -454,34 +458,18 @@ function ConversationWorkspace({ user }) {
 }
 
 export default function App() {
-  const [session, setSession] = useState(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    if (!supabase) {
-      setLoading(false);
-      return undefined;
-    }
-    let active = true;
-    supabase.auth.getSession().then(({ data, error }) => {
-      if (!active) return;
-      if (error) console.error(error);
-      setSession(data.session);
-      setLoading(false);
-    });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      setLoading(false);
-    });
-    return () => {
-      active = false;
-      listener.subscription.unsubscribe();
-    };
-  }, []);
-
-  if (loading) return <div className="auth-loading" role="status">Loading Flowra…</div>;
-  if (!session) return <AuthPage />;
   return (
-    <ConversationWorkspace user={session.user} />
+    <AuthProvider>
+      <ProtectedWorkspace />
+    </AuthProvider>
+  );
+}
+
+function ProtectedWorkspace() {
+  const { user } = useAuth();
+  return (
+    <ProtectedRoute>
+      <ConversationWorkspace user={user} />
+    </ProtectedRoute>
   );
 }
