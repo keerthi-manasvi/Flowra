@@ -28,7 +28,6 @@ export default function Login({ onSwitch }) {
         <header className="auth-heading">
           <p className="auth-brand">Flowra</p>
           <h1>Welcome Back!</h1>
-          <p>Sign in to your conversations.</p>
         </header>
 
         {(error || initializationError || !configured) && (
